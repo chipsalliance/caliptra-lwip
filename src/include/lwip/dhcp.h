@@ -116,6 +116,8 @@ struct dhcp
   /** acd struct */
   struct acd acd;
 #endif /* LWIP_DHCP_DOES_ACD_CHECK */
+  /** TFTP server from the last ACK: option 66 if given, else 'siaddr' */
+  ip_addr_t next_server;
 };
 
 

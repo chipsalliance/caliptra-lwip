@@ -195,6 +195,10 @@ enum dhcp_option_idx {
   DHCP_OPTION_IDX_NTP_SERVER,
   DHCP_OPTION_IDX_NTP_SERVER_LAST = DHCP_OPTION_IDX_NTP_SERVER + LWIP_DHCP_MAX_NTP_SERVERS - 1,
 #endif /* LWIP_DHCP_GET_NTP_SRV */
+  DHCP_OPTION_IDX_TFTP_SERVERNAME,
+#if LWIP_DHCP_BOOTP_FILE
+  DHCP_OPTION_IDX_BOOTFILE,
+#endif /* LWIP_DHCP_BOOTP_FILE */
   DHCP_OPTION_IDX_MAX
 };
 
@@ -216,6 +220,10 @@ static u8_t dhcp_discover_request_options[] = {
 #if LWIP_DHCP_GET_NTP_SRV
   , DHCP_OPTION_NTP
 #endif /* LWIP_DHCP_GET_NTP_SRV */
+  , DHCP_OPTION_TFTP_SERVERNAME
+#if LWIP_DHCP_BOOTP_FILE
+  , DHCP_OPTION_BOOTFILE
+#endif /* LWIP_DHCP_BOOTP_FILE */
   DHCP_ADD_EXTRA_REQUEST_OPTIONS
 };
 
@@ -743,6 +751,13 @@ dhcp_handle_ack(struct netif *netif, struct dhcp_msg *msg_in)
     dns_setserver(n, &dns_addr);
   }
 #endif /* LWIP_DHCP_PROVIDE_DNS_SERVERS */
+
+  /* TFTP server: option 66 if given, else the BOOTP 'siaddr' (next server) */
+  if (dhcp_option_given(dhcp, DHCP_OPTION_IDX_TFTP_SERVERNAME)) {
+    ip_addr_set_ip4_u32_val(dhcp->next_server, lwip_htonl(dhcp_get_option_value(dhcp, DHCP_OPTION_IDX_TFTP_SERVERNAME)));
+  } else {
+    ip_addr_set_ip4_u32_val(dhcp->next_server, ip4_addr_get_u32(&msg_in->siaddr));
+  }
 }
 
 /**
@@ -1501,6 +1516,125 @@ dhcp_option_hostname(u16_t options_out_len, u8_t *options, struct netif *netif)
 #endif /* LWIP_NETIF_HOSTNAME */
 
 /**
+ * Check that a string is exactly four decimal octets "a.b.c.d" (0-255, no
+ * leading zeros). ip4addr_aton() alone also accepts shorthand ("a.b.c") and
+ * octal/hex forms, which would yield an unintended address.
+ */
+static int
+dhcp_is_dotted_quad(const char *str)
+{
+  u8_t dots = 0;
+  u8_t digits = 0;
+  u16_t octet = 0;
+
+  for (; *str != '\0'; str++) {
+    if (lwip_isdigit(*str)) {
+      if ((digits == 1) && (octet == 0)) {
+        /* leading zero */
+        return 0;
+      }
+      octet = (u16_t)(octet * 10 + (u16_t)(*str - '0'));
+      digits++;
+      if ((digits > 3) || (octet > 255)) {
+        return 0;
+      }
+    } else if (*str == '.') {
+      if ((digits == 0) || (++dots > 3)) {
+        return 0;
+      }
+      digits = 0;
+      octet = 0;
+    } else {
+      return 0;
+    }
+  }
+  return (dots == 3) && (digits > 0);
+}
+
+/**
+ * Decode option 66 (TFTP server name, RFC 2132 9.4).
+ * Only a dotted-decimal IPv4 address string is supported: a host name or any
+ * other form is ignored, so 'siaddr' is used instead. The option value may
+ * span pbufs, so it is copied out of the chain.
+ */
+static err_t
+dhcp_parse_tftp_servername(struct dhcp *dhcp, const struct pbuf *q, u16_t val_offset, u8_t len)
+{
+  /* room for an IPv4 address string, an optional trailing NUL sent by the
+     server and our own terminator */
+  char str[IP4ADDR_STRLEN_MAX + 1];
+  ip4_addr_t addr;
+
+  LWIP_UNUSED_ARG(dhcp);
+  if (dhcp_option_given(dhcp, DHCP_OPTION_IDX_TFTP_SERVERNAME)) {
+    return ERR_OK;
+  }
+  if ((len == 0) || (len > IP4ADDR_STRLEN_MAX)) {
+    LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE, ("dhcp: ignoring TFTP server name of length %"U16_F"\n", (u16_t)len));
+    return ERR_OK;
+  }
+  if (pbuf_copy_partial(q, str, len, val_offset) != len) {
+    return ERR_BUF;
+  }
+  str[len] = '\0';
+  if (!dhcp_is_dotted_quad(str) || !ip4addr_aton(str, &addr)) {
+    LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE, ("dhcp: TFTP server name is not a dotted-decimal IPv4 address, ignored\n"));
+    return ERR_OK;
+  }
+  dhcp_got_option(dhcp, DHCP_OPTION_IDX_TFTP_SERVERNAME);
+  dhcp_set_option_value(dhcp, DHCP_OPTION_IDX_TFTP_SERVERNAME, lwip_ntohl(ip4_addr_get_u32(&addr)));
+  return ERR_OK;
+}
+
+#if LWIP_DHCP_BOOTP_FILE
+/**
+ * Decode option 67 (Bootfile name, RFC 2132 9.5) into dhcp->boot_file_name.
+ * Trailing NULs sent by the server are accepted (RFC 2132 2). An empty name
+ * or one that does not fit is ignored rather than truncated, leaving the
+ * BOOTP 'file' field as fallback.
+ */
+static err_t
+dhcp_parse_bootfile(struct dhcp *dhcp, const struct pbuf *q, u16_t val_offset, u8_t len)
+{
+  u16_t copy_len = (u16_t)LWIP_MIN(len, DHCP_BOOT_FILE_LEN);
+  u16_t i;
+
+  if (dhcp_option_given(dhcp, DHCP_OPTION_IDX_BOOTFILE)) {
+    return ERR_OK;
+  }
+  if (len == 0) {
+    LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE, ("dhcp: ignoring empty bootfile name\n"));
+    return ERR_OK;
+  }
+  if (pbuf_copy_partial(q, dhcp->boot_file_name, copy_len, val_offset) != copy_len) {
+    dhcp->boot_file_name[0] = '\0';
+    return ERR_BUF;
+  }
+  /* look for a NUL sent by the server within the copied bytes */
+  for (i = 0; i < copy_len; i++) {
+    if (dhcp->boot_file_name[i] == '\0') {
+      break;
+    }
+  }
+  if (i == copy_len) {
+    if (copy_len >= DHCP_BOOT_FILE_LEN) {
+      /* no room left for the terminator */
+      LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE, ("dhcp: bootfile name of length %"U16_F" too long, ignored\n", (u16_t)len));
+      dhcp->boot_file_name[0] = '\0';
+      return ERR_OK;
+    }
+    dhcp->boot_file_name[copy_len] = '\0';
+  }
+  if (dhcp->boot_file_name[0] == '\0') {
+    LWIP_DEBUGF(DHCP_DEBUG | LWIP_DBG_TRACE, ("dhcp: ignoring empty bootfile name\n"));
+    return ERR_OK;
+  }
+  dhcp_got_option(dhcp, DHCP_OPTION_IDX_BOOTFILE);
+  return ERR_OK;
+}
+#endif /* LWIP_DHCP_BOOTP_FILE */
+
+/**
  * Extract the DHCP message and the DHCP options.
  *
  * Extract the DHCP message and the DHCP options, each into a contiguous
@@ -1648,6 +1782,20 @@ again:
         LWIP_DHCP_INPUT_ERROR("len == 4", len == 4, return ERR_VAL;);
         decode_idx = DHCP_OPTION_IDX_T2;
         break;
+      case (DHCP_OPTION_TFTP_SERVERNAME):
+        decode_len = 0;
+        if (dhcp_parse_tftp_servername(dhcp, q, val_offset, len) != ERR_OK) {
+          return ERR_BUF;
+        }
+        break;
+#if LWIP_DHCP_BOOTP_FILE
+      case (DHCP_OPTION_BOOTFILE):
+        decode_len = 0;
+        if (dhcp_parse_bootfile(dhcp, q, val_offset, len) != ERR_OK) {
+          return ERR_BUF;
+        }
+        break;
+#endif /* LWIP_DHCP_BOOTP_FILE */
       default:
         decode_len = 0;
         LWIP_DEBUGF(DHCP_DEBUG, ("skipping option %"U16_F" in options\n", (u16_t)op));
@@ -1750,7 +1898,8 @@ decode_next:
     goto again;
   }
 #if LWIP_DHCP_BOOTP_FILE
-  if (!file_overloaded) {
+  /* option 67 takes precedence over the BOOTP file field */
+  if (!file_overloaded && !dhcp_option_given(dhcp, DHCP_OPTION_IDX_BOOTFILE)) {
     /* only do this for ACK messages */
     if (dhcp_option_given(dhcp, DHCP_OPTION_IDX_MSG_TYPE) &&
       (dhcp_get_option_value(dhcp, DHCP_OPTION_IDX_MSG_TYPE) == DHCP_ACK))
