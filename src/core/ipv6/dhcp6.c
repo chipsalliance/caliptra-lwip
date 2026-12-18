@@ -104,11 +104,13 @@ enum dhcp6_option_idx {
 #if LWIP_DHCP6_GET_NTP_SRV
   DHCP6_OPTION_IDX_NTP_SERVER,
 #endif /* LWIP_DHCP_GET_NTP_SRV */
+#if LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS
+  DHCP6_OPTION_IDX_BOOTFILE_URL,
+#endif /* LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS */
 #if LWIP_IPV6_DHCP6_STATEFUL
   DHCP6_OPTION_IDX_IA_NA,
   DHCP6_OPTION_IDX_STATUS_CODE,
   DHCP6_OPTION_IDX_PREFERENCE,
-  DHCP6_OPTION_IDX_BOOTFILE_URL,
 #endif /* LWIP_IPV6_DHCP6_STATEFUL */
   DHCP6_OPTION_IDX_MAX
 };
@@ -129,6 +131,43 @@ struct dhcp6_option_info dhcp6_rx_options[DHCP6_OPTION_IDX_MAX];
 #define dhcp6_get_option_start(dhcp6, idx)       (dhcp6_rx_options[idx].val_start)
 #define dhcp6_get_option_length(dhcp6, idx)      (dhcp6_rx_options[idx].val_length)
 #define dhcp6_set_option(dhcp6, idx, start, len) do { dhcp6_rx_options[idx].val_start = (start); dhcp6_rx_options[idx].val_length = (len); }while(0)
+
+#if LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS
+/** Extract Boot File URL (Option 59, RFC 5970) from a received Reply.
+ * The stored URL always reflects the latest Reply: it is cleared when the
+ * option is absent (RFC 8415 18.2.10.5), and an empty URL or one that does
+ * not fit is ignored rather than truncated.
+ */
+static void
+dhcp6_parse_bootfile_url(struct dhcp6 *dhcp6, struct pbuf *p)
+{
+  u16_t bf_start, bf_len;
+
+  dhcp6->boot_file_url[0] = '\0';
+  dhcp6->boot_file_url_len = 0;
+
+  if (!dhcp6_option_given(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL)) {
+    return;
+  }
+
+  bf_start = dhcp6_get_option_start(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL);
+  bf_len   = dhcp6_get_option_length(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL);
+
+  if ((bf_len == 0) || (bf_len > sizeof(dhcp6->boot_file_url) - 1)) {
+    LWIP_DEBUGF(DHCP6_DEBUG | LWIP_DBG_TRACE,
+      ("dhcp6: ignoring Boot File URL of length %"U16_F"\n", bf_len));
+    return;
+  }
+  if (pbuf_copy_partial(p, dhcp6->boot_file_url, bf_len, bf_start) != bf_len) {
+    dhcp6->boot_file_url[0] = '\0';
+    return;
+  }
+  dhcp6->boot_file_url[bf_len] = '\0';
+  dhcp6->boot_file_url_len = (u8_t)bf_len;
+  LWIP_DEBUGF(DHCP6_DEBUG | LWIP_DBG_STATE,
+    ("dhcp6: Boot File URL: %s\n", dhcp6->boot_file_url));
+}
+#endif /* LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS */
 
 
 const ip_addr_t dhcp6_All_DHCP6_Relay_Agents_and_Servers = IPADDR6_INIT_HOST(0xFF020000, 0, 0, 0x00010002);
@@ -1234,25 +1273,7 @@ dhcp6_handle_stateful_reply(struct netif *netif, struct pbuf *p)
 
   dhcp6_set_state(dhcp6, DHCP6_STATE_BOUND, "dhcp6_handle_stateful_reply");
 
-  /* Extract Boot File URL (Option 59, RFC 5970) if present */
-  if (dhcp6_option_given(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL)) {
-    u16_t bf_start = dhcp6_get_option_start(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL);
-    u16_t bf_len   = dhcp6_get_option_length(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL);
-    u16_t copy_len = bf_len;
-
-    if (copy_len > sizeof(dhcp6->boot_file_url) - 1) {
-      copy_len = sizeof(dhcp6->boot_file_url) - 1;
-    }
-    if (pbuf_copy_partial(p, dhcp6->boot_file_url, copy_len, bf_start) == copy_len) {
-      dhcp6->boot_file_url[copy_len] = '\0';
-      dhcp6->boot_file_url_len = (u8_t)copy_len;
-      LWIP_DEBUGF(DHCP6_DEBUG | LWIP_DBG_STATE,
-        ("dhcp6: Boot File URL: %s\n", dhcp6->boot_file_url));
-    } else {
-      dhcp6->boot_file_url[0] = '\0';
-      dhcp6->boot_file_url_len = 0;
-    }
-  }
+  dhcp6_parse_bootfile_url(dhcp6, p);
 
   /* Also process DNS/NTP options if present (reuse stateless handler) */
 #if LWIP_DHCP6_PROVIDE_DNS_SERVERS
@@ -1286,11 +1307,12 @@ dhcp6_information_request(struct netif *netif, struct dhcp6 *dhcp6)
   const u16_t requested_options[] = {
 #if LWIP_DHCP6_PROVIDE_DNS_SERVERS
     DHCP6_OPTION_DNS_SERVERS,
-    DHCP6_OPTION_DOMAIN_LIST
+    DHCP6_OPTION_DOMAIN_LIST,
 #endif
 #if LWIP_DHCP6_GET_NTP_SRV
-    , DHCP6_OPTION_SNTP_SERVERS
+    DHCP6_OPTION_SNTP_SERVERS,
 #endif
+    DHCP6_OPTION_BOOTFILE_URL,
   };
 
   u16_t msecs;
@@ -1349,15 +1371,14 @@ dhcp6_abort_config_request(struct dhcp6 *dhcp6)
 }
 
 /* Handle a REPLY to INFOREQUEST
- * This parses DNS and NTP server addresses from the reply.
+ * This parses DNS, NTP server addresses, and Boot File URL from the reply.
  */
 static void
 dhcp6_handle_config_reply(struct netif *netif, struct pbuf *p_msg_in)
 {
   struct dhcp6 *dhcp6 = netif_dhcp6_data(netif);
 
-  LWIP_UNUSED_ARG(dhcp6);
-  LWIP_UNUSED_ARG(p_msg_in);
+  dhcp6_parse_bootfile_url(dhcp6, p_msg_in);
 
 #if LWIP_DHCP6_PROVIDE_DNS_SERVERS
   if (dhcp6_option_given(dhcp6, DHCP6_OPTION_IDX_DNS_SERVER)) {
@@ -1543,11 +1564,13 @@ dhcp6_parse_reply(struct pbuf *p, struct dhcp6 *dhcp6)
         dhcp6_got_option(dhcp6, DHCP6_OPTION_IDX_PREFERENCE);
         dhcp6_set_option(dhcp6, DHCP6_OPTION_IDX_PREFERENCE, val_offset, len);
         break;
+#endif /* LWIP_IPV6_DHCP6_STATEFUL */
+#if LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS
       case (DHCP6_OPTION_BOOTFILE_URL):
         dhcp6_got_option(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL);
         dhcp6_set_option(dhcp6, DHCP6_OPTION_IDX_BOOTFILE_URL, val_offset, len);
         break;
-#endif /* LWIP_IPV6_DHCP6_STATEFUL */
+#endif /* LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS */
       default:
         LWIP_DEBUGF(DHCP6_DEBUG, ("skipping option %"U16_F" in options\n", op));
         LWIP_HOOK_DHCP6_PARSE_OPTION(ip_current_netif(), dhcp6, dhcp6->state, msg_in,

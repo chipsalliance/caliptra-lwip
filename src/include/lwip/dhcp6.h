@@ -97,10 +97,12 @@ struct dhcp6
   u32_t elapsed_msecs;
   /** Index of assigned address in netif, -1 if none */
   s8_t addr_idx;
+#endif /* LWIP_IPV6_DHCP6_STATEFUL */
+#if LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS
   /** Boot file URL from Option 59 (RFC 5970), e.g. "tftp://[fd00::1]/boot.bin" */
   char boot_file_url[128];
   u8_t boot_file_url_len;
-#endif /* LWIP_IPV6_DHCP6_STATEFUL */
+#endif /* LWIP_IPV6_DHCP6_STATEFUL || LWIP_IPV6_DHCP6_STATELESS */
 };
 
 void dhcp6_set_struct(struct netif *netif, struct dhcp6 *dhcp6);
